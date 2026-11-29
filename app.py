@@ -1,5 +1,7 @@
 import os
 import glob
+import time
+import random
 import streamlit as st
 from google import genai
 from google.genai import types
@@ -57,7 +59,6 @@ def load_markdown_summaries():
             + glob.glob(os.path.join(BASE_DIR, "*.md"))
         )
     )
-    # Exclude README.md if present in root
     md_paths = [p for p in md_paths if os.path.basename(p).lower() != "readme.md"]
 
     sections = []
@@ -113,7 +114,7 @@ for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
 
-# Handle student input
+# Handle student input with automatic retry on transient 503 errors
 if prompt := st.chat_input("Ask a question or share what you have so far on a problem..."):
     st.session_state.messages.append({"role": "user", "content": prompt})
     with st.chat_message("user"):
@@ -136,23 +137,46 @@ if prompt := st.chat_input("Ask a question or share what you have so far on a pr
 
     with st.chat_message("assistant"):
         with st.spinner("Thinking..."):
-            try:
-                response = client.models.generate_content(
-                    model="gemini-3.8-flash",
-                    contents=gemini_contents,
-                    config=types.GenerateContentConfig(
-                        system_instruction=full_system_instruction,
-                        temperature=0.4,
-                    ),
-                )
-                reply_text = response.text
+            max_retries = 3
+            reply_text = None
+            last_error = None
+
+            for attempt in range(max_retries):
+                try:
+                    response = client.models.generate_content(
+                        model="gemini-3.8-flash",
+                        contents=gemini_contents,
+                        config=types.GenerateContentConfig(
+                            system_instruction=full_system_instruction,
+                            temperature=0.4,
+                        ),
+                    )
+                    reply_text = response.text
+                    break
+                except Exception as e:
+                    last_error = e
+                    err_str = str(e)
+                    is_transient = "503" in err_str or "UNAVAILABLE" in err_str
+                    if is_transient and attempt < max_retries - 1:
+                        sleep_time = (2 ** attempt) + random.uniform(0.1, 0.6)
+                        time.sleep(sleep_time)
+                        continue
+                    break
+
+            if reply_text:
                 st.markdown(reply_text)
                 st.session_state.messages.append({"role": "assistant", "content": reply_text})
-            except Exception as e:
-                err_str = str(e)
+            else:
+                err_str = str(last_error)
                 if "503" in err_str or "UNAVAILABLE" in err_str:
-                    st.warning("Google's Gemini server is momentarily busy (503). Wait a few seconds and send again.")
+                    st.warning(
+                        "Google's Gemini server is still seeing heavy traffic (503). "
+                        "Give it 10–15 seconds and send your message again."
+                    )
                 elif "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
-                    st.warning("Rate limit reached on the free API tier. Wait ~30 seconds before sending your next message.")
+                    st.warning(
+                        "Free-tier rate or token limit reached (429). "
+                        "Wait about 30–60 seconds before sending another message."
+                    )
                 else:
-                    st.error(f"Error communicating with Gemini: {e}")
+                    st.error(f"Error communicating with Gemini: {last_error}")
