@@ -54,10 +54,10 @@ client = get_gemini_client()
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def get_fallback_models():
-    """Discovers non-omni Gemini models available on this API key as 503 backups."""
+    """Discovers candidate Gemini models on this API key excluding omni and retired 2.5-flash."""
     excluded_tokens = [
-        "omni", "embedding", "imagen", "veo", "aqa", "tts",
-        "audio", "live", "computer-use", "robotics", "gemma"
+        "omni", "2.5-flash", "2.0", "1.5", "1.0", "embedding", "imagen",
+        "veo", "aqa", "tts", "audio", "live", "computer-use", "robotics", "gemma"
     ]
     backups = []
     try:
@@ -187,19 +187,19 @@ if prompt := st.chat_input("Ask a question or share what you have so far on a pr
         for m in recent_msgs
     ]
 
-    # Try gemini-3.8-flash twice with brief backoff, then try any available backup models on 503
     attempt_plan = [
-        ("gemini-3.8-flash", 0.5),
-        ("gemini-3.8-flash", 1.2),
-    ] + [(m, 0.3) for m in backup_models]
+        ("gemini-3.8-flash", 0.0, True),
+        ("gemini-3.8-flash", 0.6, True),
+    ] + [(m, 0.3, False) for m in backup_models]
 
     with st.chat_message("assistant"):
         reply_text = None
+        primary_error = None
         last_error = None
         used_model = None
 
-        for idx, (model_id, delay) in enumerate(attempt_plan):
-            if idx > 0:
+        for model_id, delay, is_primary in attempt_plan:
+            if delay > 0:
                 time.sleep(delay + random.uniform(0.05, 0.25))
             try:
                 def stream_chunks(target_model=model_id):
@@ -222,9 +222,15 @@ if prompt := st.chat_input("Ask a question or share what you have so far on a pr
                 reply_text = None
             except Exception as e:
                 last_error = e
+                if is_primary:
+                    primary_error = e
                 err_str = str(e)
                 if "503" in err_str or "UNAVAILABLE" in err_str:
                     continue
+                if not is_primary and ("404" in err_str or "NOT_FOUND" in err_str):
+                    continue
+                if is_primary and ("404" in err_str or "NOT_FOUND" in err_str):
+                    break
                 break
 
         if reply_text:
@@ -232,10 +238,11 @@ if prompt := st.chat_input("Ask a question or share what you have so far on a pr
                 st.caption(f"Answered via fallback model `{used_model}` due to high demand on `gemini-3.8-flash`.")
             st.session_state.messages.append({"role": "assistant", "content": reply_text})
         else:
-            err_str = str(last_error)
+            reported_error = primary_error or last_error
+            err_str = str(reported_error)
             if "503" in err_str or "UNAVAILABLE" in err_str:
                 st.warning(
-                    "Gemini is experiencing high demand across models right now (503). "
+                    "Gemini is experiencing high demand right now (503). "
                     "Please wait 15–30 seconds and try sending your message again."
                 )
             elif "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
@@ -244,4 +251,4 @@ if prompt := st.chat_input("Ask a question or share what you have so far on a pr
                     "Wait about 30–60 seconds before sending another message."
                 )
             else:
-                st.error(f"API error: {last_error}")
+                st.error(f"API error: {reported_error}")
