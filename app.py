@@ -36,6 +36,9 @@ CORE PEDAGOGICAL RULES (STRICT):
 6. ASSESSMENT HANDOFF: You do NOT administer or grade official tests or quizzes. When the student demonstrates a solid grasp of a chapter—or asks how to earn grades—remind them to ask their teacher for the official makeup assessment for that chapter.
 """
 
+MAX_HISTORY_MESSAGES = 8
+MAX_CONTEXT_CHARS = 35000
+
 # --- INITIALIZE GEMINI CLIENT ---
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -63,14 +66,24 @@ def load_markdown_summaries():
 
     sections = []
     loaded_names = []
+    total_chars = 0
+
     for path in md_paths:
         try:
             with open(path, "r", encoding="utf-8") as f:
                 content = f.read().strip()
             if content:
                 filename = os.path.basename(path)
-                sections.append(f"\n--- SUMMARY: {filename} ---\n{content}")
+                block = f"\n--- SUMMARY: {filename} ---\n{content}"
+                if total_chars + len(block) > MAX_CONTEXT_CHARS:
+                    remaining = MAX_CONTEXT_CHARS - total_chars
+                    if remaining > 500:
+                        block = block[:remaining] + "\n...[truncated for speed]..."
+                    else:
+                        break
+                sections.append(block)
                 loaded_names.append(filename)
+                total_chars += len(block)
         except Exception as e:
             st.warning(f"Could not read {os.path.basename(path)}: {e}")
 
@@ -114,7 +127,7 @@ for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
 
-# Handle student input with automatic retry on transient 503 errors
+# Handle student input with streaming and fast retry on transient 503 errors
 if prompt := st.chat_input("Ask a question or share what you have so far on a problem..."):
     st.session_state.messages.append({"role": "user", "content": prompt})
     with st.chat_message("user"):
@@ -127,56 +140,59 @@ if prompt := st.chat_input("Ask a question or share what you have so far on a pr
             + summaries_context
         )
 
+    recent_messages = st.session_state.messages[-MAX_HISTORY_MESSAGES:]
     gemini_contents = [
         types.Content(
             role="user" if m["role"] == "user" else "model",
             parts=[types.Part.from_text(text=m["content"])]
         )
-        for m in st.session_state.messages
+        for m in recent_messages
     ]
 
     with st.chat_message("assistant"):
-        with st.spinner("Thinking..."):
-            max_retries = 3
-            reply_text = None
-            last_error = None
+        max_retries = 3
+        reply_text = None
+        last_error = None
 
-            for attempt in range(max_retries):
-                try:
-                    response = client.models.generate_content(
-                        model="gemini-3.8-flash",
+        for attempt in range(max_retries):
+            try:
+                def stream_chunks(model_id="gemini-3.8-flash"):
+                    stream = client.models.generate_content_stream(
+                        model=model_id,
                         contents=gemini_contents,
                         config=types.GenerateContentConfig(
                             system_instruction=full_system_instruction,
                             temperature=0.4,
                         ),
                     )
-                    reply_text = response.text
-                    break
-                except Exception as e:
-                    last_error = e
-                    err_str = str(e)
-                    is_transient = "503" in err_str or "UNAVAILABLE" in err_str
-                    if is_transient and attempt < max_retries - 1:
-                        sleep_time = (2 ** attempt) + random.uniform(0.1, 0.6)
-                        time.sleep(sleep_time)
-                        continue
-                    break
+                    for chunk in stream:
+                        if chunk.text:
+                            yield chunk.text
 
-            if reply_text:
-                st.markdown(reply_text)
-                st.session_state.messages.append({"role": "assistant", "content": reply_text})
+                reply_text = st.write_stream(stream_chunks())
+                break
+            except Exception as e:
+                last_error = e
+                err_str = str(e)
+                is_transient = "503" in err_str or "UNAVAILABLE" in err_str
+                if is_transient and attempt < max_retries - 1:
+                    time.sleep(0.5 * (attempt + 1) + random.uniform(0.05, 0.25))
+                    continue
+                break
+
+        if reply_text:
+            st.session_state.messages.append({"role": "assistant", "content": reply_text})
+        else:
+            err_str = str(last_error)
+            if "503" in err_str or "UNAVAILABLE" in err_str:
+                st.warning(
+                    "Google's Gemini server is still seeing heavy traffic (503). "
+                    "Give it 10–15 seconds and send your message again."
+                )
+            elif "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                st.warning(
+                    "Free-tier rate or token limit reached (429). "
+                    "Wait about 30–60 seconds before sending another message."
+                )
             else:
-                err_str = str(last_error)
-                if "503" in err_str or "UNAVAILABLE" in err_str:
-                    st.warning(
-                        "Google's Gemini server is still seeing heavy traffic (503). "
-                        "Give it 10–15 seconds and send your message again."
-                    )
-                elif "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
-                    st.warning(
-                        "Free-tier rate or token limit reached (429). "
-                        "Wait about 30–60 seconds before sending another message."
-                    )
-                else:
-                    st.error(f"Error communicating with Gemini: {last_error}")
+                st.error(f"Error communicating with Gemini: {last_error}")
