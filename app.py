@@ -2,6 +2,7 @@ import os
 import re
 import glob
 import time
+import random
 import streamlit as st
 from google import genai
 from google.genai import types
@@ -49,6 +50,30 @@ def get_gemini_client():
 
 
 client = get_gemini_client()
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_fallback_models():
+    """Discovers non-omni Gemini models available on this API key as 503 backups."""
+    excluded_tokens = [
+        "omni", "embedding", "imagen", "veo", "aqa", "tts",
+        "audio", "live", "computer-use", "robotics", "gemma"
+    ]
+    backups = []
+    try:
+        for m in client.models.list():
+            name = (m.name or "").replace("models/", "")
+            if not name.startswith("gemini-"):
+                continue
+            if name == "gemini-3.8-flash":
+                continue
+            if any(tok in name.lower() for tok in excluded_tokens):
+                continue
+            if name not in backups:
+                backups.append(name)
+    except Exception:
+        pass
+    return backups[:3]
 
 
 @st.cache_data(show_spinner="Loading chapter summaries...")
@@ -99,6 +124,7 @@ def get_chapter_context(docs_dict, selected_chapter):
 
 
 docs_dict = load_markdown_summaries_dict()
+backup_models = get_fallback_models()
 
 with st.sidebar:
     st.header("Current Study Focus")
@@ -161,30 +187,61 @@ if prompt := st.chat_input("Ask a question or share what you have so far on a pr
         for m in recent_msgs
     ]
 
+    # Try gemini-3.8-flash twice with brief backoff, then try any available backup models on 503
+    attempt_plan = [
+        ("gemini-3.8-flash", 0.5),
+        ("gemini-3.8-flash", 1.2),
+    ] + [(m, 0.3) for m in backup_models]
+
     with st.chat_message("assistant"):
-        status_box = st.empty()
-        status_box.info("Contacting Gemini (`gemini-3.8-flash`)...")
+        reply_text = None
+        last_error = None
+        used_model = None
 
-        try:
-            t0 = time.time()
-            response = client.models.generate_content(
-                model="gemini-3.8-flash",
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=full_instruction,
-                    temperature=0.4,
-                ),
-            )
-            elapsed = time.time() - t0
-            status_box.empty()
+        for idx, (model_id, delay) in enumerate(attempt_plan):
+            if idx > 0:
+                time.sleep(delay + random.uniform(0.05, 0.25))
+            try:
+                def stream_chunks(target_model=model_id):
+                    stream = client.models.generate_content_stream(
+                        model=target_model,
+                        contents=contents,
+                        config=types.GenerateContentConfig(
+                            system_instruction=full_instruction,
+                            temperature=0.4,
+                        ),
+                    )
+                    for chunk in stream:
+                        if chunk.text:
+                            yield chunk.text
 
-            reply_text = getattr(response, "text", None) or ""
-            if reply_text.strip():
-                st.markdown(reply_text)
-                st.caption(f"Responded in {elapsed:.1f}s")
-                st.session_state.messages.append({"role": "assistant", "content": reply_text})
+                reply_text = st.write_stream(stream_chunks())
+                if reply_text and reply_text.strip():
+                    used_model = model_id
+                    break
+                reply_text = None
+            except Exception as e:
+                last_error = e
+                err_str = str(e)
+                if "503" in err_str or "UNAVAILABLE" in err_str:
+                    continue
+                break
+
+        if reply_text:
+            if used_model and used_model != "gemini-3.8-flash":
+                st.caption(f"Answered via fallback model `{used_model}` due to high demand on `gemini-3.8-flash`.")
+            st.session_state.messages.append({"role": "assistant", "content": reply_text})
+        else:
+            err_str = str(last_error)
+            if "503" in err_str or "UNAVAILABLE" in err_str:
+                st.warning(
+                    "Gemini is experiencing high demand across models right now (503). "
+                    "Please wait 15–30 seconds and try sending your message again."
+                )
+            elif "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                st.warning(
+                    "Free-tier rate or quota limit reached (429). "
+                    "Wait about 30–60 seconds before sending another message."
+                )
             else:
-                st.warning("Gemini returned an empty response. Try sending your message again.")
-        except Exception as e:
-            status_box.empty()
-            st.error(f"API error: {e}")
+                st.error(f"API error: {last_error}")
