@@ -107,7 +107,6 @@ def get_chapter_context(docs_dict, selected_chapter):
         if matched_names:
             matched_blocks = [docs_dict[fname] for fname in matched_names]
         else:
-            # Fallback if filenames do not include chapter numbers
             matched_names = list(docs_dict.keys())
             matched_blocks = [docs_dict[fname] for fname in matched_names]
 
@@ -169,7 +168,7 @@ for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
 
-# Handle student input with streaming and fast retry on transient 503 errors
+# Handle student input with streaming, fast retry, and 503 fallback
 if prompt := st.chat_input("Ask a question or share what you have so far on a problem..."):
     st.session_state.messages.append({"role": "user", "content": prompt})
     with st.chat_message("user"):
@@ -192,35 +191,41 @@ if prompt := st.chat_input("Ask a question or share what you have so far on a pr
     ]
 
     with st.chat_message("assistant"):
-        max_retries = 3
+        candidate_models = ["gemini-3.8-flash", "gemini-2.5-flash"]
         reply_text = None
         last_error = None
 
-        for attempt in range(max_retries):
-            try:
-                def stream_chunks(model_id="gemini-3.8-flash"):
-                    stream = client.models.generate_content_stream(
-                        model=model_id,
-                        contents=gemini_contents,
-                        config=types.GenerateContentConfig(
-                            system_instruction=full_system_instruction,
-                            temperature=0.4,
-                        ),
-                    )
-                    for chunk in stream:
-                        if chunk.text:
-                            yield chunk.text
+        for model_id in candidate_models:
+            max_retries = 2
+            for attempt in range(max_retries):
+                try:
+                    def stream_chunks(target_model=model_id):
+                        stream = client.models.generate_content_stream(
+                            model=target_model,
+                            contents=gemini_contents,
+                            config=types.GenerateContentConfig(
+                                system_instruction=full_system_instruction,
+                                temperature=0.4,
+                            ),
+                        )
+                        for chunk in stream:
+                            if chunk.text:
+                                yield chunk.text
 
-                reply_text = st.write_stream(stream_chunks())
+                    reply_text = st.write_stream(stream_chunks())
+                    break
+                except Exception as e:
+                    last_error = e
+                    err_str = str(e)
+                    is_transient = "503" in err_str or "UNAVAILABLE" in err_str
+                    if is_transient and attempt < max_retries - 1:
+                        time.sleep(0.5 * (attempt + 1) + random.uniform(0.05, 0.25))
+                        continue
+                    break
+
+            if reply_text:
                 break
-            except Exception as e:
-                last_error = e
-                err_str = str(e)
-                is_transient = "503" in err_str or "UNAVAILABLE" in err_str
-                if is_transient and attempt < max_retries - 1:
-                    sleep_time = (0.5 * (attempt + 1)) + random.uniform(0.05, 0.25)
-                    time.sleep(sleep_time)
-                    continue
+            if last_error and not ("503" in str(last_error) or "UNAVAILABLE" in str(last_error)):
                 break
 
         if reply_text:
