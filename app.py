@@ -1,4 +1,5 @@
 import os
+import re
 import glob
 import time
 import random
@@ -36,8 +37,19 @@ CORE PEDAGOGICAL RULES (STRICT):
 6. ASSESSMENT HANDOFF: You do NOT administer or grade official tests or quizzes. When the student demonstrates a solid grasp of a chapter—or asks how to earn grades—remind them to ask their teacher for the official makeup assessment for that chapter.
 """
 
+CHAPTERS = [
+    "Chapter 1 - Stats Starts Here",
+    "Chapter 2 - Displaying and Describing Categorical Data",
+    "Chapter 3 - Displaying and Summarizing Quantitative Data",
+    "Chapter 4 - Understanding and Comparing Distributions",
+    "Chapter 5 - The Standard Deviation as a Ruler and the Normal Model",
+    "Chapter 6 - Sample Surveys",
+    "Chapter 7 - Experiments and Observational Studies",
+    "Chapter 8 - Designing a Statistical Study",
+]
+
 MAX_HISTORY_MESSAGES = 8
-MAX_CONTEXT_CHARS = 35000
+MAX_CHAPTER_CHARS = 18000
 
 # --- INITIALIZE GEMINI CLIENT ---
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -51,9 +63,11 @@ def get_gemini_client():
 
 client = get_gemini_client()
 
-# --- LOAD MARKDOWN CHAPTER SUMMARIES ---
+# --- LOAD & FILTER MARKDOWN CHAPTER SUMMARIES ---
 @st.cache_data(show_spinner="Loading Quarter 1 chapter summaries...")
-def load_markdown_summaries():
+def load_markdown_summaries_dict():
+    """Returns a dictionary mapping filename -> summary text."""
+    docs = {}
     materials_dir = os.path.join(BASE_DIR, "materials")
     md_paths = sorted(
         set(
@@ -64,35 +78,66 @@ def load_markdown_summaries():
     )
     md_paths = [p for p in md_paths if os.path.basename(p).lower() != "readme.md"]
 
-    sections = []
-    loaded_names = []
-    total_chars = 0
-
     for path in md_paths:
         try:
             with open(path, "r", encoding="utf-8") as f:
                 content = f.read().strip()
             if content:
                 filename = os.path.basename(path)
-                block = f"\n--- SUMMARY: {filename} ---\n{content}"
-                if total_chars + len(block) > MAX_CONTEXT_CHARS:
-                    remaining = MAX_CONTEXT_CHARS - total_chars
-                    if remaining > 500:
-                        block = block[:remaining] + "\n...[truncated for speed]..."
-                    else:
-                        break
-                sections.append(block)
-                loaded_names.append(filename)
-                total_chars += len(block)
+                docs[filename] = f"\n--- SUMMARY: {filename} ---\n{content}"
         except Exception as e:
             st.warning(f"Could not read {os.path.basename(path)}: {e}")
 
-    return "\n\n".join(sections), loaded_names
+    return docs
 
-summaries_context, loaded_files = load_markdown_summaries()
+def get_chapter_context(docs_dict, selected_chapter):
+    """Returns summary text and filenames matching the selected chapter."""
+    if not docs_dict:
+        return "", []
 
-# --- SIDEBAR: ASSESSMENT HANDOFF & SESSION RESET ---
+    if selected_chapter == "All Chapters (Slower)":
+        matched_names = list(docs_dict.keys())
+        matched_blocks = [docs_dict[name] for name in matched_names]
+    else:
+        match = re.search(r"Chapter\s+(\d+)", selected_chapter, re.IGNORECASE)
+        ch_num = match.group(1) if match else ""
+        pattern = re.compile(rf"(?:chapter|ch)[\s_-]*0?{ch_num}(?!\d)", re.IGNORECASE)
+
+        matched_names = [fname for fname in docs_dict if pattern.search(fname)]
+        if matched_names:
+            matched_blocks = [docs_dict[fname] for fname in matched_names]
+        else:
+            # Fallback if filenames do not include chapter numbers
+            matched_names = list(docs_dict.keys())
+            matched_blocks = [docs_dict[fname] for fname in matched_names]
+
+    combined = "\n\n".join(matched_blocks)
+    if len(combined) > MAX_CHAPTER_CHARS:
+        combined = combined[:MAX_CHAPTER_CHARS] + "\n...[truncated for speed]..."
+
+    return combined, matched_names
+
+docs_dict = load_markdown_summaries_dict()
+
+# --- SIDEBAR: CHAPTER FOCUS, ASSESSMENT HANDOFF & SESSION RESET ---
 with st.sidebar:
+    st.header("🎯 Current Study Focus")
+    active_chapter = st.selectbox(
+        "Which chapter would you like to focus on?",
+        options=CHAPTERS + ["All Chapters (Slower)"],
+        index=0,
+        help="Focuses on one chapter summary at a time so responses are faster."
+    )
+
+    chapter_context, active_files = get_chapter_context(docs_dict, active_chapter)
+    if active_files:
+        st.caption("Active summary: " + ", ".join(f"`{name}`" for name in active_files))
+    elif docs_dict:
+        st.caption("No chapter-specific filename match; using all summaries.")
+    else:
+        st.caption("No summary files found in repository.")
+
+    st.divider()
     st.subheader("Ready for a Grade?")
     st.info(
         "This tutor is for practice only and cannot enter grades. "
@@ -100,16 +145,13 @@ with st.sidebar:
         "**Makeup Assessment** for that chapter."
     )
 
-    if loaded_files:
-        st.caption("Loaded summaries: " + ", ".join(f"`{name}`" for name in loaded_files))
-
     if st.button("Clear Chat History", use_container_width=True):
         st.session_state.messages = []
         st.rerun()
 
 # --- MAIN CHAT INTERFACE ---
 st.title("📊 Q1 Statistics Catch-Up Tutor")
-st.caption("Quarter 1 Review (Chapters 1–8) • Guided Practice with Google Notebook Summaries")
+st.caption(f"Currently focused on: **{active_chapter}**")
 
 if "messages" not in st.session_state:
     st.session_state.messages = [
@@ -117,8 +159,8 @@ if "messages" not in st.session_state:
             "role": "assistant",
             "content": (
                 "Welcome! I'm here to help you review and catch up on Quarter 1 Statistics (Chapters 1–8). "
-                "Ask a question about any concept or share a practice problem you're working on—I'll give you hints and guide you step-by-step rather than handing over the final answer.\n\n"
-                "Which topic or chapter would you like to start with?"
+                "Pick the chapter you want to focus on in the sidebar, then ask a question or share a practice problem—I'll give you hints and guide you step-by-step rather than handing over the final answer.\n\n"
+                "What would you like to work on first?"
             )
         }
     ]
@@ -134,10 +176,10 @@ if prompt := st.chat_input("Ask a question or share what you have so far on a pr
         st.markdown(prompt)
 
     full_system_instruction = SYSTEM_PROMPT
-    if summaries_context.strip():
+    if chapter_context.strip():
         full_system_instruction += (
-            "\n\n=== QUARTER 1 CHAPTER SUMMARIES ===\n"
-            + summaries_context
+            "\n\n=== ACTIVE CHAPTER SUMMARY ===\n"
+            + chapter_context
         )
 
     recent_messages = st.session_state.messages[-MAX_HISTORY_MESSAGES:]
@@ -176,7 +218,8 @@ if prompt := st.chat_input("Ask a question or share what you have so far on a pr
                 err_str = str(e)
                 is_transient = "503" in err_str or "UNAVAILABLE" in err_str
                 if is_transient and attempt < max_retries - 1:
-                    time.sleep(0.5 * (attempt + 1) + random.uniform(0.05, 0.25))
+                    sleep_time = (0.5 * (attempt + 1)) + random.uniform(0.05, 0.25)
+                    time.sleep(sleep_time)
                     continue
                 break
 
